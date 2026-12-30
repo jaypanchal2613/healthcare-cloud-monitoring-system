@@ -11,6 +11,8 @@ services:
       DB_NAME: ${POSTGRES_DB:?Database name missing}
       DB_USER: ${POSTGRES_USER:?Database user missing}
       DB_PASSWORD: ${POSTGRES_PASSWORD:?Database password missing}
+    volumes:
+      - healthcare_monitoring_data:/monitoring-data
     depends_on:
       healthcare-db:
         condition: service_healthy
@@ -40,3 +42,4 @@ services:
 
 volumes:
   healthcare_db_data:
+  healthcare_monitoring_data:

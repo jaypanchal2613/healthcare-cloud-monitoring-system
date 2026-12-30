@@ -4,6 +4,12 @@ from database import get_connection
 from werkzeug.exceptions import HTTPException
 import boto3
 import os
+import sqlite3
+import psycopg2
+from contextlib import closing
+from health_checker import (
+    ensure_monitoring_schema, get_db_connection, pending_count
+)
 
 app = Flask(__name__)
 
@@ -155,91 +161,106 @@ def add_patient():
 # Monitoring dashboard API
 @app.route("/api/monitoring")
 def get_monitoring_data():
-    connection = get_connection()
-    cursor = connection.cursor()
+    try:
+        # Do not show a misleading SLA while observed records are unsynced.
+        if pending_count():
+            return jsonify({
+                "error": "Monitoring records are waiting for synchronization."
+            }), 503
 
-    # Get latest status of each service
-    cursor.execute("""
-        SELECT DISTINCT ON (service_name)
-            service_name,
-            status,
-            response_time_ms,
-            checked_at
-        FROM monitoring_logs
-        ORDER BY service_name, checked_at DESC
-    """)
+        with closing(get_db_connection()) as connection, connection:
+            connection.set_session(isolation_level="REPEATABLE READ", readonly=True)
+            with connection.cursor() as cursor:
+                # Get latest status of each service
+                cursor.execute("""
+                    SELECT DISTINCT ON (service_name)
+                        service_name,
+                        status,
+                        response_time_ms,
+                        checked_at
+                    FROM monitoring_logs
+                    ORDER BY service_name, checked_at DESC
+                """)
 
-    latest_records = cursor.fetchall()
-    services = []
+                latest_records = cursor.fetchall()
+                services = []
 
-    for record in latest_records:
-        services.append({
-            "service": record[0],
-            "status": record[1],
-            "response_time_ms": (
-                float(record[2]) if record[2] is not None else None
-            ),
-            "checked_at": record[3].isoformat()
-        })
+                for record in latest_records:
+                    services.append({
+                        "service": record[0],
+                        "status": record[1],
+                        "response_time_ms": (
+                            float(record[2]) if record[2] is not None else None
+                        ),
+                        "checked_at": record[3].isoformat()
+                    })
 
-    # Calculate availability during the last 24 hours
-    cursor.execute("""
-        SELECT
-            service_name,
-            COUNT(*) AS total_checks,
-            COUNT(*) FILTER (WHERE status = 'UP') AS successful_checks
-        FROM monitoring_logs
-        WHERE checked_at >= CURRENT_TIMESTAMP - INTERVAL '24 hours'
-        GROUP BY service_name
-        ORDER BY service_name
-    """)
+                # Calculate availability during the last 24 hours
+                cursor.execute("""
+                    SELECT
+                        service_name,
+                        COUNT(*) AS total_checks,
+                        COUNT(*) FILTER (WHERE status = 'UP') AS successful_checks
+                    FROM monitoring_logs
+                    WHERE checked_at >= CURRENT_TIMESTAMP - INTERVAL '24 hours'
+                    GROUP BY service_name
+                    ORDER BY service_name
+                """)
 
-    availability_records = cursor.fetchall()
-    availability = []
+                availability_records = cursor.fetchall()
+                availability = []
 
-    for record in availability_records:
-        total = record[1]
-        successful = record[2]
-        failed = total - successful
+                for record in availability_records:
+                    total = record[1]
+                    successful = record[2]
+                    failed = total - successful
 
-        percentage = (successful / total) * 100 if total else 0
+                    percentage = (successful / total) * 100 if total else 0
 
-        availability.append({
-            "service": record[0],
-            "total_checks": total,
-            "successful_checks": successful,
-            "failed_checks": failed,
-            "availability": round(percentage, 2),
-            "sla_status": (
-                "COMPLIANT"
-                if percentage >= SLA_TARGET
-                else "VIOLATION"
-            )
-        })
+                    availability.append({
+                        "service": record[0],
+                        "total_checks": total,
+                        "successful_checks": successful,
+                        "failed_checks": failed,
+                        "availability": round(percentage, 2),
+                        "sla_status": (
+                            "COMPLIANT"
+                            if percentage >= SLA_TARGET
+                            else "VIOLATION"
+                        )
+                    })
 
-    # Get latest 10 monitoring records
-    cursor.execute("""
-        SELECT service_name, status, response_time_ms, checked_at
-        FROM monitoring_logs
-        ORDER BY checked_at DESC
-        LIMIT 10
-    """)
+                # Get latest 10 monitoring records
+                cursor.execute("""
+                    SELECT service_name, status, response_time_ms, checked_at
+                    FROM monitoring_logs
+                    ORDER BY checked_at DESC
+                    LIMIT 10
+                """)
 
-    history_records = cursor.fetchall()
-    history = []
+                history_records = cursor.fetchall()
+                history = []
 
-    for record in history_records:
-        history.append({
-            "service": record[0],
-            "status": record[1],
-            "response_time_ms": (
-                float(record[2]) if record[2] is not None else None
-            ),
-            "checked_at": record[3].isoformat()
-        })
+                for record in history_records:
+                    history.append({
+                        "service": record[0],
+                        "status": record[1],
+                        "response_time_ms": (
+                            float(record[2]) if record[2] is not None else None
+                        ),
+                        "checked_at": record[3].isoformat()
+                    })
 
-    cursor.close()
-    connection.close()
+        if pending_count():
+            return jsonify({
+                "error": "Monitoring records are waiting for synchronization."
+            }), 503
+
+    except (psycopg2.Error, sqlite3.Error, OSError):
+        app.logger.exception("Monitoring data temporarily unavailable")
+        return jsonify({
+            "error": "Monitoring data temporarily unavailable. Please retry."
+        }), 503
 
     return jsonify({
         "services": services,
@@ -265,6 +286,9 @@ def init_db():
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     """)
+
+    # Initialize the monitoring table (including the additive event ID migration).
+    ensure_monitoring_schema(cursor)
 
     connection.commit()
     cursor.close()

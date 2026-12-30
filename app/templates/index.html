@@ -291,6 +291,11 @@
     function displaySLA(prefix, record) {
 
         if (!record) {
+            document.getElementById(prefix + "-success").textContent = "--";
+            document.getElementById(prefix + "-failed").textContent = "--";
+            const status = document.getElementById(prefix + "-sla-status");
+            status.textContent = "--";
+            status.className = "value";
             return;
         }
 
@@ -321,7 +326,8 @@
             const response = await fetch("/api/monitoring");
 
             if (!response.ok) {
-                throw new Error("Monitoring API request failed");
+                const errorData = await response.json().catch(() => ({}));
+                throw new Error(errorData.error || "Monitoring API request failed");
             }
 
             const data = await response.json();
@@ -453,6 +459,21 @@
 
 
         } catch (error) {
+
+            // Do not retain old UP / COMPLIANT values after a failed refresh.
+            displayStatus("app-status", null);
+            displayStatus("db-status", null);
+            displaySLA("app", null);
+            displaySLA("db", null);
+            document.getElementById("app-availability").textContent = "--";
+            document.getElementById("db-availability").textContent = "--";
+            document.getElementById("response-time").textContent = "Response time: --";
+            const row = document.createElement("tr");
+            const cell = document.createElement("td");
+            cell.colSpan = 4;
+            cell.textContent = "Monitoring data temporarily unavailable.";
+            row.appendChild(cell);
+            document.getElementById("history").replaceChildren(row);
 
             document.getElementById("last-updated").textContent =
                 "Unable to load monitoring data: " + error.message;

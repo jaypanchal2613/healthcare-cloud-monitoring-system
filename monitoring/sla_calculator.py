@@ -1,37 +1,47 @@
 import os
 import psycopg2
+import sqlite3
+from contextlib import closing
+from health_checker import get_db_connection, sync_pending_results, pending_count
 
 
 SLA_TARGET = 99.5
 
 
 def get_connection():
-    return psycopg2.connect(
-        host=os.getenv("DB_HOST", "healthcare-db"),
-        database=os.getenv("DB_NAME"),
-        user=os.getenv("DB_USER"),
-        password=os.getenv("DB_PASSWORD"),
-        port=5432
-    )
+    return get_db_connection()
 
 
 def calculate_sla():
-    connection = get_connection()
-    cursor = connection.cursor()
+    try:
+        # Flush older observations before calculating the SLA.
+        sync_pending_results()
 
-    # Get monitoring records from the last 24 hours
-    cursor.execute("""
-        SELECT
-            service_name,
-            COUNT(*) AS total_checks,
-            COUNT(*) FILTER (WHERE status = 'UP') AS successful_checks
-        FROM monitoring_logs
-        WHERE checked_at >= CURRENT_TIMESTAMP - INTERVAL '24 hours'
-        GROUP BY service_name
-        ORDER BY service_name
-    """)
+        if pending_count():
+            print("SLA report unavailable: monitoring records are pending.")
+            return 1
 
-    results = cursor.fetchall()
+        with closing(get_connection()) as connection, connection:
+            with connection.cursor() as cursor:
+                cursor.execute("""
+                    SELECT
+                        service_name,
+                        COUNT(*) AS total_checks,
+                        COUNT(*) FILTER (WHERE status = 'UP') AS successful_checks
+                    FROM monitoring_logs
+                    WHERE checked_at >= CURRENT_TIMESTAMP - INTERVAL '24 hours'
+                    GROUP BY service_name
+                    ORDER BY service_name
+                """)
+                results = cursor.fetchall()
+
+        if pending_count():
+            print("SLA report unavailable: monitoring records are pending.")
+            return 1
+
+    except (psycopg2.Error, sqlite3.Error, OSError) as error:
+        print("SLA report unavailable; monitoring data could not be synchronized or read:", error)
+        return 1
 
     print("\nHEALTHCARE CLOUD SLA REPORT")
     print("============================")
@@ -58,9 +68,8 @@ def calculate_sla():
         print("Availability:", round(availability, 2), "%")
         print("SLA Status:", compliance)
 
-    cursor.close()
-    connection.close()
+    return 0
 
 
 if __name__ == "__main__":
-    calculate_sla()
+    raise SystemExit(calculate_sla())
