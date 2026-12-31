@@ -1,0 +1,20 @@
+name: GitHub Runner Diagnostic
+
+on:
+  push:
+    branches:
+      - test/github-runner
+
+permissions: {}
+
+jobs:
+  runner-test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Verify Runner
+        run: |
+          echo "GitHub Runner is working successfully"
+          uname -a
+          date -u
+          python3 --version
